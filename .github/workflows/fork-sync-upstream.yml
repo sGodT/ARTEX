@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       verify_sync_permissions:
-        description: Verify upstream sync on a temporary branch before syncing main
+        description: Run only the read-only upstream preflight (no sync)
         type: boolean
         default: false
 
@@ -57,35 +57,58 @@ jobs:
           if not metadata.get("fork") or metadata.get("parent", {}).get("full_name") != upstream:
               raise RuntimeError("Unexpected upstream repository; no changes were made.")
 
-          upstream_sha = api(f"repos/{upstream}/git/ref/heads/main")["object"]["sha"]
+          def head_sha(repository):
+              return api(f"repos/{repository}/git/ref/heads/main")["object"]["sha"]
+
+          def summary(message):
+              with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as log:
+                  log.write("## ARTEX upstream sync\n\n" + message + "\n")
 
           def verify_contains(branch_sha):
               comparison = api(
-                  f"repos/{repo}/compare/{upstream_sha}...{branch_sha}?per_page=1&page=2"
+                  f"repos/{repo}/compare/{upstream_sha}...{branch_sha}?per_page=1&page=1"
               )
               if comparison["behind_by"] != 0:
                   raise RuntimeError("The synced branch still lacks upstream commits.")
 
-          if os.environ.get("VERIFY_SYNC", "").lower() == "true":
-              test_branch = "automation/sync-check-" + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"]
-              api(
-                  f"repos/{repo}/git/refs",
-                  "POST",
-                  {"ref": f"refs/heads/{test_branch}", "sha": "23d52d224fe0c9e08906c5babf837b91d34bbbc8"},
-              )
-              try:
-                  api(f"repos/{repo}/merge-upstream", "POST", {"branch": test_branch})
-                  test_sha = api(f"repos/{repo}/git/ref/heads/{test_branch}")["object"]["sha"]
-                  verify_contains(test_sha)
-                  print("Temporary-branch sync verification passed.")
-              finally:
-                  api(f"repos/{repo}/git/refs/heads/{test_branch}", "DELETE")
+          before = head_sha(repo)
+          upstream_sha = head_sha(upstream)
+          comparison = api(f"repos/{repo}/compare/{before}...{upstream_sha}?per_page=1&page=1")
+          if comparison["ahead_by"] == 0:
+              summary("Already up to date; no changes made.")
+              print("Already up to date.")
+              raise SystemExit(0)
 
-          before = api(f"repos/{repo}/git/ref/heads/main")["object"]["sha"]
+          # GitHub returns at most 300 changed files, on the first page only.
+          # Fail closed if the list may be truncated or is unavailable.
+          files = comparison.get("files")
+          if not isinstance(files, list) or len(files) >= 300:
+              summary("Cannot verify all changed files. Review and sync manually.")
+              raise RuntimeError("Incomplete upstream file comparison; no changes made.")
+
+          blocked = sorted({
+              path
+              for entry in files
+              for path in (entry.get("filename"), entry.get("previous_filename"))
+              if isinstance(path, str) and path.startswith(".github/workflows/")
+          })
+          if blocked:
+              summary("Upstream workflows changed; manual review required.\n\n" +
+                      "\n".join(f"- {path}" for path in blocked))
+              raise RuntimeError("Upstream workflow changes require manual sync; no changes made.")
+
+          if os.environ.get("VERIFY_SYNC", "").lower() == "true":
+              summary("Read-only preflight passed; no branch changes made.")
+              print("Read-only preflight passed.")
+              raise SystemExit(0)
+
+          # Recheck both refs immediately before the GitHub merge operation.
+          if head_sha(repo) != before or head_sha(upstream) != upstream_sha:
+              raise RuntimeError("Refs changed during preflight; retry on a new run.")
           result = api(f"repos/{repo}/merge-upstream", "POST", {"branch": "main"})
           after = api(f"repos/{repo}/git/ref/heads/main")["object"]["sha"]
           verify_contains(after)
-          summary = (
+          sync_summary = (
               "## ARTEX upstream sync\n\n"
               f"- Upstream commit: `{upstream_sha}`\n"
               f"- Previous fork commit: `{before}`\n"
@@ -93,6 +116,6 @@ jobs:
               f"- Result: {result.get('message', 'Verified')}\n\n"
               "This workflow updates the GitHub fork only. It performs no deployment.\n"
           )
-          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(summary, encoding="utf-8")
+          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(sync_summary, encoding="utf-8")
           print(result.get("message", "Upstream sync verified."))
           PY
